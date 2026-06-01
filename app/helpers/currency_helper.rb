@@ -5,6 +5,51 @@ module CurrencyHelper
   # Note: To reference a currency in code, use Currency::[3-char-ref].
   # e.g. Currency::USD, Currency::CAD
 
+  COUNTRY_TO_CURRENCY = {
+    "US" => "usd",
+    "CA" => "cad",
+    "GB" => "gbp",
+    "IE" => "eur",
+    "DE" => "eur",
+    "FR" => "eur",
+    "ES" => "eur",
+    "IT" => "eur",
+    "NL" => "eur",
+    "BE" => "eur",
+    "PT" => "eur",
+    "AT" => "eur",
+    "FI" => "eur",
+    "GR" => "eur",
+    "JP" => "jpy",
+    "AU" => "aud",
+    "CH" => "chf",
+    "SE" => "sek",
+    "NO" => "nok",
+    "DK" => "dkk",
+    "BR" => "brl",
+    "MX" => "mxn",
+    "IN" => "inr",
+    "SG" => "sgd",
+    "HK" => "hkd",
+    "KR" => "krw",
+    "NZ" => "nzd",
+    "ZA" => "zar",
+    "PL" => "pln",
+    "CZ" => "czk",
+    "HU" => "huf",
+    "TR" => "try",
+    "IL" => "ils",
+    "AE" => "aed",
+    "SA" => "sar",
+    "TH" => "thb",
+    "ID" => "idr",
+    "PH" => "php",
+    "MY" => "myr",
+    "AR" => "ars",
+  }.freeze
+  BUYER_LOCAL_CURRENCY_RATE_TTL = 24.hours.to_i
+  BUYER_LOCAL_CURRENCY_PREWARM_DEBOUNCE_TTL = 1.minute.to_i
+
   def currency_namespace
     Redis::Namespace.new(:currencies, redis: $redis)
   end
@@ -50,6 +95,147 @@ module CurrencyHelper
       currency_namespace.set(formatted_currency.to_s, new_rate)
       new_rate.to_f.to_s
     end
+  end
+
+  def buyer_currency_for_ip(ip)
+    buyer_currency_for_country(GeoIp.lookup(ip)&.country_code)
+  rescue StandardError
+    nil
+  end
+
+  def buyer_currency_for_country(country_code)
+    COUNTRY_TO_CURRENCY[country_code.to_s.upcase]
+  end
+
+  def buyer_local_price_cents(price_cents:, from_currency:, to_currency:, rate: nil)
+    return price_cents if from_currency.to_s.casecmp?(to_currency.to_s)
+
+    rate ||= buyer_local_currency_rate(from_currency:, to_currency:)
+    return if rate.blank?
+
+    from_subunit_to_unit = subunit_to_unit(from_currency)
+    to_subunit_to_unit = subunit_to_unit(to_currency)
+    ((BigDecimal(price_cents.to_s) / from_subunit_to_unit) * rate * to_subunit_to_unit).round
+  rescue StandardError
+    nil
+  end
+
+  def buyer_local_currency_rate(from_currency:, to_currency:)
+    from_currency = from_currency.to_s.downcase
+    to_currency = to_currency.to_s.downcase
+    return BigDecimal("1") if from_currency == to_currency
+
+    cache_key = buyer_local_currency_rate_cache_key(from_currency:, to_currency:, date: Date.current)
+    cached_rate = currency_namespace.get(cache_key)
+    return BigDecimal(cached_rate) if cached_rate.present? && cached_rate.to_d.positive?
+
+    # On cold cache: fall back to last known good rate (stale-while-revalidate) and enqueue
+    # a background refresh. We never make a synchronous HTTP call on the render path.
+    # Debounce the enqueue with a short-lived NX key so a traffic spike right after the daily
+    # cache expires doesn't fire perform_async (and its dedup-digest round-trip) on every render.
+    enqueue_prewarm_buyer_local_currency_rate(from_currency:, to_currency:)
+
+    stale_rate = currency_namespace.get(buyer_local_currency_stale_rate_cache_key(from_currency:, to_currency:))
+    BigDecimal(stale_rate) if stale_rate.present? && stale_rate.to_d.positive?
+  end
+
+  # Synchronous path used by background jobs (cron + prewarm). Safe to block on HTTP here.
+  def refresh_buyer_local_currency_rate!(from_currency:, to_currency:)
+    from_currency = from_currency.to_s.downcase
+    to_currency = to_currency.to_s.downcase
+    return BigDecimal("1") if from_currency == to_currency
+
+    rate = query_buyer_local_currency_rate(from_currency:, to_currency:)
+    return nil if rate.blank? || !rate.to_d.positive?
+
+    cache_key = buyer_local_currency_rate_cache_key(from_currency:, to_currency:, date: Date.current)
+    currency_namespace.set(cache_key, rate.to_s, ex: BUYER_LOCAL_CURRENCY_RATE_TTL)
+    currency_namespace.set(buyer_local_currency_stale_rate_cache_key(from_currency:, to_currency:), rate.to_s)
+    rate.to_d
+  rescue StandardError
+    nil
+  end
+
+  def buyer_currency_display_props(product:, price_cents:, ip:)
+    product_currency = product.price_currency_type.to_s.downcase
+    creator_opted_in = product.user.show_buyer_local_currency?
+
+    default_props = {
+      product_id: product.external_id,
+      creator_opted_in:,
+      buyer_currency_shown: product_currency,
+      product_currency:,
+      buyer_local_price_cents: nil,
+      rate: nil,
+      variant: "default",
+    }
+
+    return default_props unless creator_opted_in
+
+    buyer_currency = buyer_currency_for_ip(ip)
+    return default_props unless buyer_currency.present? && buyer_currency != product_currency
+
+    rate = buyer_local_currency_rate(from_currency: product_currency, to_currency: buyer_currency)
+    return default_props if rate.blank?
+
+    local_price_cents = buyer_local_price_cents(
+      price_cents:,
+      from_currency: product_currency,
+      to_currency: buyer_currency,
+      rate:
+    )
+    return default_props if local_price_cents.blank?
+
+    {
+      product_id: product.external_id,
+      creator_opted_in:,
+      buyer_currency_shown: buyer_currency,
+      product_currency:,
+      buyer_local_price_cents: local_price_cents,
+      rate: rate.to_f,
+      variant: "buyer_local",
+    }
+  rescue StandardError
+    # Graceful degradation: never re-run the operations that may have raised
+    # (product.user.show_buyer_local_currency?, price_currency_type) — return a
+    # static safe default so the product page renders without local-currency display.
+    {
+      product_id: product.external_id,
+      creator_opted_in: false,
+      buyer_currency_shown: nil,
+      product_currency: nil,
+      buyer_local_price_cents: nil,
+      rate: nil,
+      variant: "default",
+    }
+  end
+
+  def buyer_local_price_props(product:, original_price_cents: nil, buyer_currency_display:)
+    return {} unless buyer_currency_display&.dig(:variant) == "buyer_local"
+
+    buyer_currency = buyer_currency_display[:buyer_currency_shown]
+    rate = BigDecimal(buyer_currency_display[:rate].to_s)
+    minor_unit_rate = rate *
+      BigDecimal(subunit_to_unit(buyer_currency).to_s) /
+      BigDecimal(subunit_to_unit(product.price_currency_type).to_s)
+    props = {
+      buyer_currency:,
+      buyer_local_currency_rate: minor_unit_rate.to_f,
+      buyer_local_currency_subunit_to_unit: subunit_to_unit(buyer_currency),
+      buyer_local_price_cents: buyer_currency_display[:buyer_local_price_cents],
+    }
+
+    if original_price_cents.present?
+      local_original_price_cents = buyer_local_price_cents(
+        price_cents: original_price_cents,
+        from_currency: product.price_currency_type,
+        to_currency: buyer_currency,
+        rate:
+      )
+      props[:buyer_local_original_price_cents] = local_original_price_cents if local_original_price_cents.present?
+    end
+
+    props
   end
 
   def get_usd_cents(currency_type, quantity, rate: nil)
@@ -146,5 +332,38 @@ module CurrencyHelper
     return base_formatted_label if duration_in_months.blank?
 
     "#{base_formatted_label} x #{(duration_in_months / number_of_months).round}"
+  end
+
+  def query_buyer_local_currency_rate(from_currency:, to_currency:)
+    # Called only from the cache refresh path, not directly while rendering product pages.
+    rates = JSON.parse(URI.open(CURRENCY_SOURCE).read)["rates"]
+    from_rate = from_currency.to_s.casecmp?(Currency::USD) ? BigDecimal("1") : BigDecimal(rates[from_currency.to_s.upcase].to_s)
+    to_rate = to_currency.to_s.casecmp?(Currency::USD) ? BigDecimal("1") : BigDecimal(rates[to_currency.to_s.upcase].to_s)
+    return if from_rate.blank? || !from_rate.positive? || to_rate.blank? || !to_rate.positive?
+
+    to_rate / from_rate
+  end
+
+  def buyer_local_currency_rate_cache_key(from_currency:, to_currency:, date:)
+    "buyer_local_currency_rate:#{from_currency}:#{to_currency}:#{date}"
+  end
+
+  def buyer_local_currency_stale_rate_cache_key(from_currency:, to_currency:)
+    "buyer_local_currency_rate:#{from_currency}:#{to_currency}:latest"
+  end
+
+  def buyer_local_currency_prewarm_debounce_cache_key(from_currency:, to_currency:)
+    "buyer_local_currency_rate:#{from_currency}:#{to_currency}:prewarm_enqueued"
+  end
+
+  def enqueue_prewarm_buyer_local_currency_rate(from_currency:, to_currency:)
+    debounce_key = buyer_local_currency_prewarm_debounce_cache_key(from_currency:, to_currency:)
+    return unless currency_namespace.set(debounce_key, "1", nx: true, ex: BUYER_LOCAL_CURRENCY_PREWARM_DEBOUNCE_TTL)
+
+    PrewarmBuyerLocalCurrencyRateJob.perform_async(from_currency, to_currency)
+  end
+
+  def subunit_to_unit(currency_type)
+    Money::Currency.new(currency_type.to_s.downcase).subunit_to_unit
   end
 end

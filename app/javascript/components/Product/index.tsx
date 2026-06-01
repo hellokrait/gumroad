@@ -11,6 +11,7 @@ import { Discount } from "$app/parsers/checkout";
 import {
   AnalyticsData,
   AssetPreview,
+  BuyerCurrencyDisplay,
   COMMISSION_DEPOSIT_PROPORTION,
   CustomButtonTextOption,
   FreeTrial,
@@ -24,7 +25,7 @@ import { formatDate } from "$app/utils/date";
 import { formatOrderOfMagnitude } from "$app/utils/formatOrderOfMagnitude";
 import { variantLabel } from "$app/utils/labels";
 import { assertResponseError } from "$app/utils/request";
-import { startTrackingForSeller, trackProductEvent } from "$app/utils/user_analytics";
+import { startTrackingForSeller, trackBuyerCurrencyDisplayView, trackProductEvent } from "$app/utils/user_analytics";
 
 import { NavigationButton } from "$app/components/Button";
 import {
@@ -106,6 +107,12 @@ export type Product = {
   duration_in_months: number | null;
   is_sales_limited: boolean;
   price_cents: number;
+  buyer_currency?: string;
+  buyer_local_currency_rate?: number;
+  buyer_local_currency_subunit_to_unit?: number;
+  buyer_local_price_cents?: number;
+  buyer_local_original_price_cents?: number;
+  buyer_currency_display?: BuyerCurrencyDisplay;
   pwyw: { suggested_price_cents: number | null } | null;
   installment_plan: InstallmentPlan | null;
   ratings: RatingsWithPercentages | null;
@@ -320,11 +327,14 @@ export const Product = ({
     if (disableAnalytics) return;
     if (product.seller) {
       startTrackingForSeller(product.seller.id, product.analytics);
+      trackBuyerCurrencyDisplayView(product.seller.id, product.buyer_currency_display);
       trackProductEvent(product.seller.id, {
         permalink: product.permalink,
         action: "viewed",
         product_name: product.name,
       });
+    } else {
+      trackBuyerCurrencyDisplayView(undefined, product.buyer_currency_display);
     }
     void incrementProductViews({ permalink: product.permalink, recommendedBy: searchParams.get("recommended_by") });
     if (product.has_third_party_analytics)
@@ -390,6 +400,11 @@ export const Product = ({
                 isPayWhatYouWant={!!product.pwyw}
                 isSalesLimited={product.is_sales_limited}
                 creatorName={product.seller?.name}
+                buyerCurrency={product.buyer_currency}
+                buyerLocalCurrencyRate={product.buyer_local_currency_rate}
+                buyerLocalCurrencySubunitToUnit={product.buyer_local_currency_subunit_to_unit}
+                buyerLocalPriceCents={product.buyer_local_price_cents}
+                buyerLocalOriginalPriceCents={product.buyer_local_original_price_cents}
               />
             </div>
           ) : null}
